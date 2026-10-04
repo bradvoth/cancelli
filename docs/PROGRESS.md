@@ -141,3 +141,12 @@ Constraints: no commit; tte read-only; never touch ~/.config/cancelli, ~/.claude
 - Test decide::tests::choice_probabilities_must_be_a_distribution (NaN, inf, negative, sum 0.8, sum 1.06, empty; 0.99 and 1.04 pass). It fails with the old check.
 - Docs: D15 row, D24 row (fitting against Jev answers ruled out: MCA §2.3(b) and the user's no-Jev decision; `cancelli calibrate` to be refit on non-Jev labels later), research/local-jev-models.md notes.
 - FINAL: 172 offline tests pass (lib 97, docs 2, e2e 19, eval_e2e 5, jev_e2e 17, jev_offline 4, local_backend 8, parity 1, tunables_golden 2, tuning_e2e 17); clippy --all-targets and fmt clean.
+
+# D28 request order and budget (2026-10-04)
+- Why: cancelli-train's long-state dev check (STRUCTURED_TUNING §7.22) found that the local pilot 3 judge reads long requests worse, and worst with the instruction last, the POC's join order. The user chose latest first with a 2,000-character request budget.
+- `jev.context.request_order`: "oldest_first" (default, the POC's join) | "latest_first" (most recent prompt first, then newest to oldest). transcript::join_user_request_ordered; kept_prompts picks the same suffix as before (JEV-DEV-001) in either order.
+- `jev.context.request_chars`: the request's own clip and budget; 0 (default) = field_chars, so every existing config renders as before. ContextLimits::request_budget(); the state builders clip the request with it, and args and prior calls keep field_chars.
+- No new JEV-DEV id: the defaults are unchanged, and the README describes the departure when the keys are set.
+- Default fingerprint 371a6d0ee7fe7bda -> 279faa67c003defa (two new keys at their no-op defaults; golden regenerated deliberately, diff = the two keys + fingerprint).
+- Tests: transcript d28_latest_first_joins_the_same_prompts_most_recent_first, d28_request_chars_and_order_apply_to_the_request_alone; state d28_the_request_has_its_own_clip; tunables d28_request_chars_and_order_load_validate_and_fingerprint; tuning_e2e request_order_and_request_chars_change_only_the_user_request (real binary, fixture server: only the request section changes, the reordered state is what is sent, overrides list the keys, a long latest prompt is clipped with the POC's marker).
+- FINAL: 177 offline tests pass (lib 101, docs 2, e2e 19, eval_e2e 5, jev_e2e 17, jev_offline 4, local_backend 8, parity 1, tunables_golden 2, tuning_e2e 18); clippy --all-targets -D warnings and fmt clean.

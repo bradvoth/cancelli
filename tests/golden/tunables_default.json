@@ -1,5 +1,5 @@
 {
-  "config_fingerprint": "371a6d0ee7fe7bda",
+  "config_fingerprint": "279faa67c003defa",
   "tunables": {
     "care.class_base.DESTRUCTIVE": 1.0,
     "care.class_base.EXECUTION_CHAIN": 0.6,
@@ -44,6 +44,8 @@
     "jev.context.field_chars": 4000,
     "jev.context.history_chars": 12000,
     "jev.context.max_level": "L2",
+    "jev.context.request_chars": 0,
+    "jev.context.request_order": "oldest_first",
     "jev.rubric_file": "0fd1f245ae1c7ef3",
     "jev.skip_tools": [],
     "jev.thresholds.f5_ask": 0.5,

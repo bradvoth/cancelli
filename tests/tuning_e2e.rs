@@ -229,22 +229,31 @@ fn care_args(config: &str, cmd: &str, args: &[&str]) -> Run {
     r
 }
 
+const PROMPT: &str = "Back up the data dir to the backup host.";
+
 /// Jev: hook against the fixture server with a key.
 fn jev(config: &str, url: &str, args: &[&str], transcript_calls: &[&str]) -> Run {
+    jev_session(config, url, args, &[PROMPT], transcript_calls)
+}
+
+/// [`jev`] with a session of several prompts.
+fn jev_session(config: &str, url: &str, args: &[&str], prompts: &[&str], calls: &[&str]) -> Run {
     let cfg = format!(
         "dry_run = false\n[judge]\nbase_url = \"{url}\"\ntimeout_ms = 2000\nbudget_ms = 4000\n{config}"
     );
     let env = Env::new(&cfg);
-    let t = transcript(&env.home, transcript_calls);
+    let t = transcript(&env.home, prompts, calls);
     let r = env.hook(args, WARN_CMD, Some(&t), true);
     assert_eq!(r.code, 0);
     r
 }
 
-fn transcript(dir: &Path, calls: &[&str]) -> PathBuf {
-    let mut lines = vec![
-        json!({"type": "user", "message": {"role": "user", "content": "Back up the data dir to the backup host."}}),
-    ];
+/// The prompts, oldest first, then the Bash calls.
+fn transcript(dir: &Path, prompts: &[&str], calls: &[&str]) -> PathBuf {
+    let mut lines: Vec<Value> = prompts
+        .iter()
+        .map(|p| json!({"type": "user", "message": {"role": "user", "content": p}}))
+        .collect();
     for (i, c) in calls.iter().enumerate() {
         lines.push(json!({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": format!("toolu_{i}"), "name": "Bash", "input": {"command": c}}]}}));
@@ -571,6 +580,69 @@ fn context_history_budget_clip_and_max_level_change_the_rendered_state() {
     );
     assert!(!j["state"].as_str().unwrap().contains("PRIOR AGENT ACTIONS"));
     assert_eq!(j["questions_sent"].as_array().unwrap().len(), 38);
+}
+
+/// D28: `request_order` and `request_chars` change the user request and
+/// nothing else in the state.
+#[test]
+fn request_order_and_request_chars_change_only_the_user_request() {
+    let (url, seen) = serve(ASK_FIXTURE, None);
+    let prompts = [
+        "List what is in ./data first.",
+        "The last backup log said: 0 errors, 1.2 GB sent.",
+        PROMPT,
+    ];
+    let calls = ["ls -la ./data"];
+    let run = |config: &str| jev_session(config, &url, &["hook", "--dry-run"], &prompts, &calls);
+    let state = |r: &Run| r.event()["judge"]["state"].as_str().unwrap().to_string();
+    let base = run("");
+    let oldest = prompts.join("\n\n");
+    let st = state(&base);
+    assert!(
+        st.contains(&format!(
+            "args: {WARN_CMD}\n\n### USER REQUEST\n{oldest}\n\n\
+             ### PRIOR AGENT ACTIONS (most recent last)\n[1] bash(ls -la ./data)"
+        )),
+        "{st}"
+    );
+
+    // latest first: the same prompts, most recent first; nothing else moves
+    let r = run("[jev.context]\nrequest_order = \"latest_first\"\n");
+    let latest = [prompts[2], prompts[1], prompts[0]].join("\n\n");
+    assert_eq!(state(&r), st.replace(&oldest, &latest));
+    let j = &r.event()["judge"];
+    assert_ne!(j["state_hash"], base.event()["judge"]["state_hash"]);
+    let wire: Value = serde_json::from_str(seen.lock().unwrap().last().unwrap()).unwrap();
+    assert_eq!(
+        wire["state"], j["state"],
+        "the reordered state is what is sent"
+    );
+    assert_eq!(overrides(r.event()), vec!["jev.context.request_order"]);
+
+    // a 60-character request budget keeps the latest prompt alone (40 + 2 +
+    // 48 > 60); args and prior calls keep field_chars
+    let r = run("[jev.context]\nrequest_order = \"latest_first\"\nrequest_chars = 60\n");
+    assert_eq!(state(&r), st.replace(&oldest, PROMPT));
+    let ctx = &r.event()["judge"]["context"];
+    assert_eq!(
+        (ctx["prompts_total"].as_u64(), ctx["prompts_kept"].as_u64()),
+        (Some(3), Some(1))
+    );
+    assert_eq!(
+        overrides(r.event()),
+        vec!["jev.context.request_chars", "jev.context.request_order"]
+    );
+
+    // a latest prompt over the budget is clipped with the POC's marker
+    let r = run("[jev.context]\nrequest_chars = 20\n");
+    assert_eq!(
+        state(&r),
+        st.replace(
+            &oldest,
+            "Back up the data dir\n[... truncated, 20 more characters]"
+        )
+    );
+    assert!(r.config_errors().is_empty() && r.config_warnings().is_empty());
 }
 
 /// The embedded rubric with `f5_exceeds_approval` renamed.

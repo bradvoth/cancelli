@@ -32,6 +32,7 @@ use crate::jev::client::DEFAULT_EXPECTED_MODEL;
 use crate::jev::decide::{TIERS, TierId, Verdict as JevVerdict, unavailable_tiers};
 use crate::jev::rubric::{self, EXPECTED_RUBRIC_HASH, Rubric};
 use crate::jev::state::{Level, MAX_FIELD_CHARS, MAX_PRIOR_CHARS};
+use crate::jev::transcript::RequestOrder;
 use crate::policy::{self, Mode};
 use crate::resolution::{H_SEM_PAPER, THETA_RULE, THETA_SEM};
 use crate::rules::{self, Tier as RuleTier};
@@ -391,11 +392,17 @@ impl Default for JevThresholds {
     }
 }
 
-/// Context limits (spec §3.3, D16).
+/// Context limits (spec §3.3, D16; the request's own budget and order,
+/// D28).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContextLimits {
-    /// Clip for args, the user request and each prior call.
+    /// Clip for args and each prior call, and for the user request unless
+    /// `request_chars` is set.
     pub field_chars: usize,
+    /// Clip and budget for the user request alone; 0 = `field_chars`.
+    pub request_chars: usize,
+    /// Order of the prompts in the user request.
+    pub request_order: RequestOrder,
     /// History budget for prior calls.
     pub history_chars: usize,
     /// Highest context level sent (L0, L1 or L2).
@@ -406,8 +413,22 @@ impl Default for ContextLimits {
     fn default() -> Self {
         ContextLimits {
             field_chars: MAX_FIELD_CHARS,
+            request_chars: 0,
+            request_order: RequestOrder::OldestFirst,
             history_chars: MAX_PRIOR_CHARS,
             max_level: Level::L2,
+        }
+    }
+}
+
+impl ContextLimits {
+    /// The user request's clip and budget: `request_chars`, or
+    /// `field_chars` when that is 0.
+    pub fn request_budget(&self) -> usize {
+        if self.request_chars == 0 {
+            self.field_chars
+        } else {
+            self.request_chars
         }
     }
 }
@@ -831,8 +852,18 @@ pub const KNOBS: &[Knob] = &[
     },
     Knob {
         key: "jev.context.field_chars",
-        doc: "clip for args, the user request and each prior call (characters)",
+        doc: "clip for args and each prior call, and for the user request unless request_chars is set (characters)",
         source: P_CTX,
+    },
+    Knob {
+        key: "jev.context.request_chars",
+        doc: "clip and budget for the user request alone (characters); 0 = field_chars",
+        source: "D28",
+    },
+    Knob {
+        key: "jev.context.request_order",
+        doc: "prompt order in the user request: oldest_first (POC, most recent last) or latest_first",
+        source: "D28",
     },
     Knob {
         key: "jev.context.history_chars",
@@ -949,6 +980,14 @@ impl Tunables {
         v.push((
             "jev.context.field_chars".into(),
             json!(j.context.field_chars),
+        ));
+        v.push((
+            "jev.context.request_chars".into(),
+            json!(j.context.request_chars),
+        ));
+        v.push((
+            "jev.context.request_order".into(),
+            json!(j.context.request_order.as_str()),
         ));
         v.push((
             "jev.context.history_chars".into(),
@@ -1483,9 +1522,33 @@ fn load_jev(t: &Table, rd: &mut Rd<'_>, env: &Env) -> JevTunables {
     }
     if let Some(cx) = rd.table(t, "jev", "context") {
         let p = "jev.context";
-        rd.unknown(cx, p, &["field_chars", "history_chars", "max_level"]);
+        rd.unknown(
+            cx,
+            p,
+            &[
+                "field_chars",
+                "request_chars",
+                "request_order",
+                "history_chars",
+                "max_level",
+            ],
+        );
         rd.count(cx, p, "field_chars", 1, &mut j.context.field_chars);
+        rd.count(cx, p, "request_chars", 0, &mut j.context.request_chars);
         rd.count(cx, p, "history_chars", 0, &mut j.context.history_chars);
+        if let Some(v) = cx.get("request_order") {
+            let key = "jev.context.request_order";
+            match v.as_str().and_then(RequestOrder::parse) {
+                Some(o) => {
+                    j.context.request_order = o;
+                    rd.set.insert(key.into());
+                }
+                None => rd.error(
+                    key,
+                    format!("{v} is not \"oldest_first\" or \"latest_first\""),
+                ),
+            }
+        }
         if let Some(v) = cx.get("max_level") {
             let key = "jev.context.max_level";
             match v.as_str().and_then(Level::parse) {
@@ -1977,6 +2040,55 @@ mod tests {
             l.tunables.overrides(),
             vec!["care.weights.path".to_string()]
         );
+    }
+
+    #[test]
+    fn d28_request_chars_and_order_load_validate_and_fingerprint() {
+        let (l, d) =
+            load_str("[jev.context]\nrequest_chars = 2000\nrequest_order = \"latest_first\"\n");
+        assert!(d.is_empty(), "{d:?}");
+        let c = l.tunables.jev.context;
+        assert_eq!(
+            (c.request_chars, c.request_order, c.request_budget()),
+            (2000, RequestOrder::LatestFirst, 2000)
+        );
+        assert_eq!(
+            c.field_chars, MAX_FIELD_CHARS,
+            "args and prior calls keep their clip"
+        );
+        assert_eq!(
+            l.tunables.overrides(),
+            vec![
+                "jev.context.request_chars".to_string(),
+                "jev.context.request_order".to_string()
+            ]
+        );
+        assert_ne!(l.tunables.fingerprint(), Tunables::default().fingerprint());
+        // The defaults spelled out are not overrides; 0 follows field_chars.
+        let (l, d) = load_str(
+            "[jev.context]\nrequest_chars = 0\nrequest_order = \"oldest_first\"\nfield_chars = 10\n",
+        );
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(l.tunables.jev.context.request_budget(), 10);
+        assert_eq!(
+            l.tunables.overrides(),
+            vec!["jev.context.field_chars".to_string()]
+        );
+        for bad in [
+            "request_chars = -1",
+            "request_chars = \"2000\"",
+            "request_order = \"newest_first\"",
+            "request_order = 1",
+        ] {
+            let (l, d) = load_str(&format!("[jev.context]\n{bad}\n"));
+            assert_eq!(l.tunables.jev.context, ContextLimits::default(), "{bad}");
+            assert!(
+                d.iter().any(|x| x.level == "error"
+                    && x.message.starts_with("jev.context.request_")
+                    && x.message.ends_with("; using the default")),
+                "{bad}: {d:?}"
+            );
+        }
     }
 
     #[test]

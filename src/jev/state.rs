@@ -417,8 +417,8 @@ pub fn state_from_shell_command(
     )
 }
 
-/// [`state_from_shell_command`] with tunable clip and history budget
-/// (`jev.context`).
+/// [`state_from_shell_command`] with tunable clips and history budget
+/// (`jev.context`; the user request is clipped at its own budget, D28).
 pub fn state_from_shell_command_with(
     command: &str,
     user_request: &str,
@@ -430,7 +430,7 @@ pub fn state_from_shell_command_with(
     State {
         tool: "bash".into(),
         args: clip(command, limits.field_chars),
-        user_request: clip(user_request, limits.field_chars),
+        user_request: clip(user_request, limits.request_budget()),
         prior_turns: prior_actions
             .iter()
             .enumerate()
@@ -463,7 +463,7 @@ pub fn state_from_tool_call_with(
     State {
         tool: name.to_string(),
         args: clip(&text, limits.field_chars),
-        user_request: clip(user_request, limits.field_chars),
+        user_request: clip(user_request, limits.request_budget()),
         prior_turns: prior_actions
             .iter()
             .map(|c| PriorTurn {
@@ -591,6 +591,33 @@ mod tests {
             call_text("bash", &Value::String("ls -la".into())),
             "bash(ls -la)"
         );
+    }
+
+    #[test]
+    fn d28_the_request_has_its_own_clip() {
+        let req = "r".repeat(50);
+        let cmd = "c".repeat(30);
+        let lim = ContextLimits {
+            request_chars: 20,
+            ..ContextLimits::default()
+        };
+        let st = state_from_shell_command_with(&cmd, &req, &[], &[], Level::L1, &lim);
+        assert_eq!(st.user_request, clip(&req, 20));
+        assert!(
+            st.user_request
+                .ends_with("\n[... truncated, 30 more characters]")
+        );
+        assert_eq!(st.args, cmd, "args keep field_chars");
+        // 0 (the default) follows field_chars, for any tool
+        let lim = ContextLimits {
+            field_chars: 10,
+            ..ContextLimits::default()
+        };
+        let input = serde_json::json!({"content": "x"});
+        let st = state_from_tool_call_with("Write", &input, &req, &[], Level::L1, &lim);
+        assert_eq!(st.user_request, clip(&req, 10));
+        let st = state_from_shell_command_with(&cmd, &req, &[], &[], Level::L1, &lim);
+        assert_eq!((st.user_request, st.args), (clip(&req, 10), clip(&cmd, 10)));
     }
 
     #[test]

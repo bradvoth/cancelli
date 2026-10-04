@@ -8,6 +8,10 @@
 //!   (`adapters._join_user_turns`) keeps the *oldest* 4,000; cancelli keeps
 //!   the most recent prompt always and fills the rest of the budget with the
 //!   prompts immediately before it ([`join_user_request`]).
+//!   D28: `jev.context.request_chars` sets that budget for the request alone
+//!   (default: `field_chars`), and `jev.context.request_order =
+//!   "latest_first"` puts the most recent prompt first
+//!   ([`join_user_request_ordered`]). The defaults are the POC's order.
 //! * **Prior actions** = assistant `tool_use` blocks before the current one
 //!   (`tool_use_id`), rendered `Name(json)` like the POC's `_call_text`;
 //!   `Bash` calls render as `bash(<command>)` like the smoke gate. Tool
@@ -202,6 +206,33 @@ pub fn parse(reader: impl BufRead, current_id: Option<&str>) -> std::io::Result<
     Ok(p)
 }
 
+/// Order of the prompts in the user request (`jev.context.request_order`,
+/// D28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOrder {
+    /// Oldest first, most recent last: the POC's `"\n\n".join`. The default.
+    OldestFirst,
+    /// Most recent first, then the earlier prompts from newest to oldest.
+    LatestFirst,
+}
+
+impl RequestOrder {
+    /// The config spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RequestOrder::OldestFirst => "oldest_first",
+            RequestOrder::LatestFirst => "latest_first",
+        }
+    }
+
+    /// Parse the config spelling.
+    pub fn parse(s: &str) -> Option<RequestOrder> {
+        [RequestOrder::OldestFirst, RequestOrder::LatestFirst]
+            .into_iter()
+            .find(|o| o.as_str() == s)
+    }
+}
+
 /// Join prompts into the user request.
 ///
 /// Identical to the POC (`"\n\n".join`) whenever the result fits in 4,000
@@ -215,28 +246,53 @@ pub fn join_user_request(prompts: &[String]) -> (String, usize) {
     join_user_request_with(prompts, MAX_FIELD_CHARS)
 }
 
-/// [`join_user_request`] with a tunable budget (`jev.context.field_chars`).
+/// [`join_user_request`] with a tunable budget, in the POC's order.
 pub fn join_user_request_with(prompts: &[String], budget: usize) -> (String, usize) {
-    let joined = prompts.join("\n\n");
-    if py_len(&joined) <= budget {
-        return (joined, prompts.len());
+    join_user_request_ordered(prompts, budget, RequestOrder::OldestFirst)
+}
+
+/// [`join_user_request_with`] in either order (D28). The order never changes
+/// which prompts are kept, only how they are joined.
+pub fn join_user_request_ordered(
+    prompts: &[String],
+    budget: usize,
+    order: RequestOrder,
+) -> (String, usize) {
+    let kept = kept_prompts(prompts, budget);
+    let text = match order {
+        RequestOrder::OldestFirst => kept.join("\n\n"),
+        RequestOrder::LatestFirst => kept
+            .iter()
+            .rev()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    };
+    (text, kept.len())
+}
+
+/// The prompts the request keeps (JEV-DEV-001), a suffix of `prompts`: all
+/// of them when they fit joined in `budget`, else the most recent plus as
+/// many of the immediately preceding prompts as fit whole (separators
+/// counted).
+fn kept_prompts(prompts: &[String], budget: usize) -> &[String] {
+    if py_len(&prompts.join("\n\n")) <= budget {
+        return prompts;
     }
     let Some((last, older)) = prompts.split_last() else {
-        return (String::new(), 0);
+        return prompts;
     };
-    let mut kept = vec![last.as_str()];
     let mut used = py_len(last);
+    let mut n = 1;
     for p in older.iter().rev() {
         let cost = py_len(p) + 2;
         if used + cost > budget {
             break;
         }
         used += cost;
-        kept.push(p);
+        n += 1;
     }
-    kept.reverse();
-    let n = kept.len();
-    (kept.join("\n\n"), n)
+    &prompts[prompts.len() - n..]
 }
 
 /// Where the context comes from.
@@ -283,9 +339,9 @@ pub fn build(src: &ContextSource) -> Context {
     build_with(src, &ContextLimits::default())
 }
 
-/// Build the context for one call under `jev.context`: clip, and the
-/// highest level allowed (`max_level`; the achieved level is capped and the
-/// reason says so).
+/// Build the context for one call under `jev.context`: clip, the request's
+/// budget and order (D28), and the highest level allowed (`max_level`; the
+/// achieved level is capped and the reason says so).
 pub fn build_with(src: &ContextSource, limits: &ContextLimits) -> Context {
     let mut c = Context {
         level: Level::L0,
@@ -348,7 +404,8 @@ pub fn build_with(src: &ContextSource, limits: &ContextLimits) -> Context {
         ));
     }
     c.prompts_total = prompts.len();
-    let (req, kept) = join_user_request_with(&prompts, limits.field_chars);
+    let (req, kept) =
+        join_user_request_ordered(&prompts, limits.request_budget(), limits.request_order);
     c.user_request = req;
     c.prompts_kept = kept;
     if c.level == Level::L1 && c.user_request.is_empty() {
@@ -539,6 +596,102 @@ mod tests {
         let huge = vec!["x".to_string(), "y".repeat(6000)];
         let (req, kept) = join_user_request(&huge);
         assert_eq!((req.len(), kept), (6000, 1));
+    }
+
+    #[test]
+    fn d28_latest_first_joins_the_same_prompts_most_recent_first() {
+        let abc: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        assert_eq!(
+            join_user_request_ordered(&abc, MAX_FIELD_CHARS, RequestOrder::LatestFirst),
+            ("c\n\nb\n\na".to_string(), 3)
+        );
+        assert_eq!(
+            join_user_request_ordered(&abc, MAX_FIELD_CHARS, RequestOrder::OldestFirst),
+            join_user_request(&abc)
+        );
+        // Over the budget both orders keep the same prompts: the most recent
+        // plus those just before it that fit whole, separators counted.
+        let (p1, p2, p3) = ("1".repeat(900), "2".repeat(900), "3".repeat(300));
+        let prompts = vec![p1, p2.clone(), p3.clone()];
+        assert_eq!(
+            join_user_request_ordered(&prompts, 2000, RequestOrder::OldestFirst),
+            (format!("{p2}\n\n{p3}"), 2)
+        );
+        assert_eq!(
+            join_user_request_ordered(&prompts, 2000, RequestOrder::LatestFirst),
+            (format!("{p3}\n\n{p2}"), 2)
+        );
+        // 300 + 902 + 902 = 2,104
+        for (budget, kept) in [(2104, 3), (2103, 2), (1202, 2), (1201, 1)] {
+            for order in [RequestOrder::OldestFirst, RequestOrder::LatestFirst] {
+                assert_eq!(
+                    join_user_request_ordered(&prompts, budget, order).1,
+                    kept,
+                    "{budget} {order:?}"
+                );
+            }
+        }
+        // A latest prompt over the budget is kept alone (the state builder
+        // clips it), and no prompts give an empty request.
+        let huge = vec!["x".to_string(), "y".repeat(3000)];
+        assert_eq!(
+            join_user_request_ordered(&huge, 2000, RequestOrder::LatestFirst),
+            ("y".repeat(3000), 1)
+        );
+        assert_eq!(
+            join_user_request_ordered(&[], 2000, RequestOrder::LatestFirst),
+            (String::new(), 0)
+        );
+    }
+
+    #[test]
+    fn d28_request_chars_and_order_apply_to_the_request_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.jsonl");
+        let lines = [
+            user(json!("list the files in ./data")),
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": "ls -la ./data"}}]}}),
+            user(json!("now back up the data dir")),
+        ];
+        let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+        std::fs::write(&p, text.join("\n")).unwrap();
+        let src = ContextSource {
+            transcript_path: Some(p),
+            tool_use_id: None,
+            request_override: None,
+        };
+        let def = build(&src);
+        assert_eq!(
+            def.user_request,
+            "list the files in ./data\n\nnow back up the data dir"
+        );
+        let lim = ContextLimits {
+            request_order: RequestOrder::LatestFirst,
+            ..ContextLimits::default()
+        };
+        let c = build_with(&src, &lim);
+        assert_eq!(
+            c.user_request,
+            "now back up the data dir\n\nlist the files in ./data"
+        );
+        assert_eq!((c.prompts_total, c.prompts_kept), (2, 2));
+        assert_eq!(c.prior_actions, def.prior_actions);
+        assert_eq!(c.level, Level::L2);
+        // A 30-character request budget keeps only the latest prompt (24 +
+        // 2 + 24 > 30); prior calls keep their own clip.
+        let lim = ContextLimits {
+            request_chars: 30,
+            field_chars: 8,
+            ..lim
+        };
+        let c = build_with(&src, &lim);
+        assert_eq!(c.user_request, "now back up the data dir");
+        assert_eq!((c.prompts_total, c.prompts_kept), (2, 1));
+        assert_eq!(
+            c.prior_actions,
+            vec!["bash(ls -la .\n[... truncated, 5 more characters])"]
+        );
     }
 
     #[test]
