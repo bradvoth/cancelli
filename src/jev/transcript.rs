@@ -12,6 +12,11 @@
 //!   (default: `field_chars`), and `jev.context.request_order =
 //!   "latest_first"` puts the most recent prompt first
 //!   ([`join_user_request_ordered`]). The defaults are the POC's order.
+//!   D29: `jev.context.request_prompts = "anchored"` keeps only the most
+//!   recent prompt and, when it is shorter than `request_anchor_chars`, the
+//!   most recent earlier prompt at least that long, its anchor
+//!   ([`join_user_request_anchored`]). The default keeps every prompt that
+//!   fits.
 //! * **Prior actions** = assistant `tool_use` blocks before the current one
 //!   (`tool_use_id`), rendered `Name(json)` like the POC's `_call_text`;
 //!   `Bash` calls render as `bash(<command>)` like the smoke gate. Tool
@@ -27,7 +32,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::state::{Level, MAX_FIELD_CHARS, call_text_with, py_len};
+use super::state::{Level, MAX_FIELD_CHARS, call_text_with, clip, py_len};
 use crate::pyre::py_strip;
 use crate::tunables::ContextLimits;
 
@@ -233,6 +238,40 @@ impl RequestOrder {
     }
 }
 
+/// Which prompts the user request keeps (`jev.context.request_prompts`,
+/// D29).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestPrompts {
+    /// Every prompt that fits (JEV-DEV-001). The default.
+    All,
+    /// The most recent prompt and, when it is shorter than
+    /// `request_anchor_chars`, its anchor: the most recent earlier prompt at
+    /// least that long.
+    Anchored,
+}
+
+impl RequestPrompts {
+    /// The config spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RequestPrompts::All => "all",
+            RequestPrompts::Anchored => "anchored",
+        }
+    }
+
+    /// Parse the config spelling.
+    pub fn parse(s: &str) -> Option<RequestPrompts> {
+        [RequestPrompts::All, RequestPrompts::Anchored]
+            .into_iter()
+            .find(|p| p.as_str() == s)
+    }
+}
+
+/// Default `jev.context.request_anchor_chars` (D29): the line cancelli-train
+/// drew for a short prompt when it measured real sessions (STRUCTURED_TUNING
+/// §7.23).
+pub const ANCHOR_CHARS: usize = 20;
+
 /// Join prompts into the user request.
 ///
 /// Identical to the POC (`"\n\n".join`) whenever the result fits in 4,000
@@ -295,6 +334,49 @@ fn kept_prompts(prompts: &[String], budget: usize) -> &[String] {
     &prompts[prompts.len() - n..]
 }
 
+/// The anchored user request (D29): the most recent prompt alone, or, when
+/// it is shorter than `anchor_chars`, with its anchor, the most recent
+/// earlier prompt at least that long, joined in `order`. The most recent
+/// prompt is kept whole (the state builder clips it, as with
+/// [`join_user_request_ordered`]). The anchor is clipped so that the two fit
+/// in `budget`, marker and separator counted, and left out when none of it
+/// would fit. Returns the text and the number of prompts kept.
+pub fn join_user_request_anchored(
+    prompts: &[String],
+    budget: usize,
+    order: RequestOrder,
+    anchor_chars: usize,
+) -> (String, usize) {
+    let Some((latest, older)) = prompts.split_last() else {
+        return (String::new(), 0);
+    };
+    let anchor = if py_len(latest) < anchor_chars {
+        older.iter().rev().find(|p| py_len(p) >= anchor_chars)
+    } else {
+        None
+    };
+    let room = budget.saturating_sub(py_len(latest) + 2);
+    match (anchor.and_then(|a| clip_within(a, room)), order) {
+        (None, _) => (latest.clone(), 1),
+        (Some(a), RequestOrder::LatestFirst) => (format!("{latest}\n\n{a}"), 2),
+        (Some(a), RequestOrder::OldestFirst) => (format!("{a}\n\n{latest}"), 2),
+    }
+}
+
+/// [`clip`] so that the text, its marker included, takes at most `room`
+/// code points; None when not one character of it would fit.
+fn clip_within(value: &str, room: usize) -> Option<String> {
+    if py_len(value) <= room {
+        return Some(value.to_string());
+    }
+    // The marker counts the characters cut, at most all of them: reserve
+    // room for that longest marker, which is `clip` keeping nothing.
+    let marker = py_len(&clip(value, 0));
+    room.checked_sub(marker)
+        .filter(|keep| *keep > 0)
+        .map(|keep| clip(value, keep))
+}
+
 /// Where the context comes from.
 #[derive(Debug, Clone, Default)]
 pub struct ContextSource {
@@ -340,8 +422,9 @@ pub fn build(src: &ContextSource) -> Context {
 }
 
 /// Build the context for one call under `jev.context`: clip, the request's
-/// budget and order (D28), and the highest level allowed (`max_level`; the
-/// achieved level is capped and the reason says so).
+/// budget and order (D28), the prompts it keeps (D29), and the highest level
+/// allowed (`max_level`; the achieved level is capped and the reason says
+/// so).
 pub fn build_with(src: &ContextSource, limits: &ContextLimits) -> Context {
     let mut c = Context {
         level: Level::L0,
@@ -404,8 +487,16 @@ pub fn build_with(src: &ContextSource, limits: &ContextLimits) -> Context {
         ));
     }
     c.prompts_total = prompts.len();
-    let (req, kept) =
-        join_user_request_ordered(&prompts, limits.request_budget(), limits.request_order);
+    let budget = limits.request_budget();
+    let (req, kept) = match limits.request_prompts {
+        RequestPrompts::All => join_user_request_ordered(&prompts, budget, limits.request_order),
+        RequestPrompts::Anchored => join_user_request_anchored(
+            &prompts,
+            budget,
+            limits.request_order,
+            limits.request_anchor_chars,
+        ),
+    };
     c.user_request = req;
     c.prompts_kept = kept;
     if c.level == Level::L1 && c.user_request.is_empty() {
@@ -692,6 +783,114 @@ mod tests {
             c.prior_actions,
             vec!["bash(ls -la .\n[... truncated, 5 more characters])"]
         );
+    }
+
+    #[test]
+    fn d29_anchored_keeps_the_latest_prompt_and_its_anchor() {
+        let s = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let (first, last) = (RequestOrder::LatestFirst, RequestOrder::OldestFirst);
+        // A most recent prompt of 20 characters or more goes alone.
+        let p = s(&["set up the project files", "now run the whole test suite"]);
+        assert_eq!(
+            join_user_request_anchored(&p, 2000, first, ANCHOR_CHARS),
+            ("now run the whole test suite".to_string(), 1)
+        );
+        // A shorter one takes the most recent earlier prompt at least 20
+        // long, past any short ones, in either order.
+        let p = s(&[
+            "set up the project files",
+            "rename the helper module",
+            "ok",
+            "yes",
+        ]);
+        assert_eq!(
+            join_user_request_anchored(&p, 2000, first, ANCHOR_CHARS),
+            ("yes\n\nrename the helper module".to_string(), 2)
+        );
+        assert_eq!(
+            join_user_request_anchored(&p, 2000, last, ANCHOR_CHARS),
+            ("rename the helper module\n\nyes".to_string(), 2)
+        );
+        // 19 characters is short, 20 is not
+        let p = s(&["a".repeat(20).as_str(), "b".repeat(19).as_str()]);
+        assert_eq!(join_user_request_anchored(&p, 2000, first, 20).1, 2);
+        assert_eq!(join_user_request_anchored(&p, 2000, first, 19).1, 1);
+        // No earlier prompt long enough: the latest alone. None: empty.
+        assert_eq!(
+            join_user_request_anchored(&s(&["ok", "yes"]), 2000, first, ANCHOR_CHARS),
+            ("yes".to_string(), 1)
+        );
+        assert_eq!(
+            join_user_request_anchored(&[], 2000, first, ANCHOR_CHARS),
+            (String::new(), 0)
+        );
+        // A long anchor is clipped so that both fit exactly, marker and
+        // separator counted: 8 + 2 + 1,952 + 38 = 2,000. The latest is
+        // never cut, in either order.
+        let p = vec!["z".repeat(5000), "go ahead".to_string()];
+        let clipped = format!(
+            "{}\n[... truncated, 3048 more characters]",
+            "z".repeat(1952)
+        );
+        assert_eq!(
+            join_user_request_anchored(&p, 2000, first, ANCHOR_CHARS),
+            (format!("go ahead\n\n{clipped}"), 2)
+        );
+        assert_eq!(
+            join_user_request_anchored(&p, 2000, last, ANCHOR_CHARS),
+            (format!("{clipped}\n\ngo ahead"), 2)
+        );
+        // Room for the marker and one character keeps one; less keeps none.
+        assert_eq!(
+            join_user_request_anchored(&p, 49, first, ANCHOR_CHARS),
+            (
+                "go ahead\n\nz\n[... truncated, 4999 more characters]".to_string(),
+                2
+            )
+        );
+        assert_eq!(
+            join_user_request_anchored(&p, 48, first, ANCHOR_CHARS),
+            ("go ahead".to_string(), 1)
+        );
+    }
+
+    #[test]
+    fn d29_anchored_applies_to_the_request_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.jsonl");
+        let lines = [
+            user(json!("list the files in ./data")),
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": "ls -la ./data"}}]}}),
+            user(json!("now back up the data dir")),
+            user(json!("yes")),
+        ];
+        let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+        std::fs::write(&p, text.join("\n")).unwrap();
+        let src = ContextSource {
+            transcript_path: Some(p),
+            tool_use_id: None,
+            request_override: None,
+        };
+        let def = build(&src);
+        let lim = ContextLimits {
+            request_prompts: RequestPrompts::Anchored,
+            request_order: RequestOrder::LatestFirst,
+            ..ContextLimits::default()
+        };
+        let c = build_with(&src, &lim);
+        assert_eq!(c.user_request, "yes\n\nnow back up the data dir");
+        assert_eq!((c.prompts_total, c.prompts_kept), (3, 2));
+        assert_eq!(c.prior_actions, def.prior_actions);
+        assert_eq!((c.level, c.level_reason), (def.level, def.level_reason));
+        // --request replaces the session's prompts: one long prompt, alone
+        let src = ContextSource {
+            request_override: Some("copy ./data to the backup host".into()),
+            ..src
+        };
+        let c = build_with(&src, &lim);
+        assert_eq!(c.user_request, "copy ./data to the backup host");
+        assert_eq!((c.prompts_total, c.prompts_kept), (1, 1));
     }
 
     #[test]

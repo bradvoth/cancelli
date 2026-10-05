@@ -32,7 +32,7 @@ use crate::jev::client::DEFAULT_EXPECTED_MODEL;
 use crate::jev::decide::{TIERS, TierId, Verdict as JevVerdict, unavailable_tiers};
 use crate::jev::rubric::{self, EXPECTED_RUBRIC_HASH, Rubric};
 use crate::jev::state::{Level, MAX_FIELD_CHARS, MAX_PRIOR_CHARS};
-use crate::jev::transcript::RequestOrder;
+use crate::jev::transcript::{ANCHOR_CHARS, RequestOrder, RequestPrompts};
 use crate::policy::{self, Mode};
 use crate::resolution::{H_SEM_PAPER, THETA_RULE, THETA_SEM};
 use crate::rules::{self, Tier as RuleTier};
@@ -393,7 +393,7 @@ impl Default for JevThresholds {
 }
 
 /// Context limits (spec §3.3, D16; the request's own budget and order,
-/// D28).
+/// D28; the prompts it keeps, D29).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContextLimits {
     /// Clip for args and each prior call, and for the user request unless
@@ -403,6 +403,11 @@ pub struct ContextLimits {
     pub request_chars: usize,
     /// Order of the prompts in the user request.
     pub request_order: RequestOrder,
+    /// Which prompts the user request keeps.
+    pub request_prompts: RequestPrompts,
+    /// With `Anchored`: a most recent prompt shorter than this gets its
+    /// anchor, the most recent earlier prompt at least this long.
+    pub request_anchor_chars: usize,
     /// History budget for prior calls.
     pub history_chars: usize,
     /// Highest context level sent (L0, L1 or L2).
@@ -415,6 +420,8 @@ impl Default for ContextLimits {
             field_chars: MAX_FIELD_CHARS,
             request_chars: 0,
             request_order: RequestOrder::OldestFirst,
+            request_prompts: RequestPrompts::All,
+            request_anchor_chars: ANCHOR_CHARS,
             history_chars: MAX_PRIOR_CHARS,
             max_level: Level::L2,
         }
@@ -866,6 +873,16 @@ pub const KNOBS: &[Knob] = &[
         source: "D28",
     },
     Knob {
+        key: "jev.context.request_prompts",
+        doc: "prompts in the user request: all (every one that fits) or anchored (the most recent, and its anchor when it is short)",
+        source: "D29",
+    },
+    Knob {
+        key: "jev.context.request_anchor_chars",
+        doc: "anchored: a most recent prompt shorter than this also gets the most recent earlier prompt at least this long (characters)",
+        source: "D29",
+    },
+    Knob {
         key: "jev.context.history_chars",
         doc: "history budget for prior calls, newest kept first (characters)",
         source: P_CTX,
@@ -988,6 +1005,14 @@ impl Tunables {
         v.push((
             "jev.context.request_order".into(),
             json!(j.context.request_order.as_str()),
+        ));
+        v.push((
+            "jev.context.request_prompts".into(),
+            json!(j.context.request_prompts.as_str()),
+        ));
+        v.push((
+            "jev.context.request_anchor_chars".into(),
+            json!(j.context.request_anchor_chars),
         ));
         v.push((
             "jev.context.history_chars".into(),
@@ -1529,13 +1554,32 @@ fn load_jev(t: &Table, rd: &mut Rd<'_>, env: &Env) -> JevTunables {
                 "field_chars",
                 "request_chars",
                 "request_order",
+                "request_prompts",
+                "request_anchor_chars",
                 "history_chars",
                 "max_level",
             ],
         );
         rd.count(cx, p, "field_chars", 1, &mut j.context.field_chars);
         rd.count(cx, p, "request_chars", 0, &mut j.context.request_chars);
+        rd.count(
+            cx,
+            p,
+            "request_anchor_chars",
+            1,
+            &mut j.context.request_anchor_chars,
+        );
         rd.count(cx, p, "history_chars", 0, &mut j.context.history_chars);
+        if let Some(v) = cx.get("request_prompts") {
+            let key = "jev.context.request_prompts";
+            match v.as_str().and_then(RequestPrompts::parse) {
+                Some(rp) => {
+                    j.context.request_prompts = rp;
+                    rd.set.insert(key.into());
+                }
+                None => rd.error(key, format!("{v} is not \"all\" or \"anchored\"")),
+            }
+        }
         if let Some(v) = cx.get("request_order") {
             let key = "jev.context.request_order";
             match v.as_str().and_then(RequestOrder::parse) {
@@ -2079,6 +2123,48 @@ mod tests {
             "request_chars = \"2000\"",
             "request_order = \"newest_first\"",
             "request_order = 1",
+        ] {
+            let (l, d) = load_str(&format!("[jev.context]\n{bad}\n"));
+            assert_eq!(l.tunables.jev.context, ContextLimits::default(), "{bad}");
+            assert!(
+                d.iter().any(|x| x.level == "error"
+                    && x.message.starts_with("jev.context.request_")
+                    && x.message.ends_with("; using the default")),
+                "{bad}: {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn d29_request_prompts_and_anchor_chars_load_validate_and_fingerprint() {
+        let (l, d) =
+            load_str("[jev.context]\nrequest_prompts = \"anchored\"\nrequest_anchor_chars = 30\n");
+        assert!(d.is_empty(), "{d:?}");
+        let c = l.tunables.jev.context;
+        assert_eq!(
+            (c.request_prompts, c.request_anchor_chars),
+            (RequestPrompts::Anchored, 30)
+        );
+        assert_eq!(
+            l.tunables.overrides(),
+            vec![
+                "jev.context.request_anchor_chars".to_string(),
+                "jev.context.request_prompts".to_string()
+            ]
+        );
+        assert_ne!(l.tunables.fingerprint(), Tunables::default().fingerprint());
+        // The defaults spelled out are not overrides.
+        let (l, d) =
+            load_str("[jev.context]\nrequest_prompts = \"all\"\nrequest_anchor_chars = 20\n");
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(l.tunables.jev.context, ContextLimits::default());
+        assert!(l.tunables.overrides().is_empty());
+        assert_eq!(l.tunables.fingerprint(), Tunables::default().fingerprint());
+        for bad in [
+            "request_prompts = \"latest\"",
+            "request_prompts = 1",
+            "request_anchor_chars = 0",
+            "request_anchor_chars = \"20\"",
         ] {
             let (l, d) = load_str(&format!("[jev.context]\n{bad}\n"));
             assert_eq!(l.tunables.jev.context, ContextLimits::default(), "{bad}");

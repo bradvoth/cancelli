@@ -645,6 +645,77 @@ fn request_order_and_request_chars_change_only_the_user_request() {
     assert!(r.config_errors().is_empty() && r.config_warnings().is_empty());
 }
 
+/// D29: `request_prompts = "anchored"` sends the most recent prompt and,
+/// when it is short, its anchor; nothing else in the state changes.
+#[test]
+fn request_prompts_anchored_keeps_the_latest_prompt_and_its_anchor() {
+    let (url, seen) = serve(ASK_FIXTURE, None);
+    let first = "List what is in ./data first.";
+    let log = "The last backup log said: 0 errors, 1.2 GB sent.";
+    let calls = ["ls -la ./data"];
+    let session = |config: &str, prompts: &[&str]| {
+        jev_session(config, &url, &["hook", "--dry-run"], prompts, &calls)
+    };
+    let state = |r: &Run| r.event()["judge"]["state"].as_str().unwrap().to_string();
+    let live = "[jev.context]\nrequest_order = \"latest_first\"\nrequest_chars = 2000\n\
+                request_prompts = \"anchored\"\n";
+
+    // "go ahead" is short: it takes the most recent prompt of 20 characters
+    // or more, past "ok"
+    let prompts = [first, PROMPT, "ok", "go ahead"];
+    let base = session("", &prompts);
+    let all = prompts.join("\n\n");
+    let st = state(&base);
+    assert!(
+        st.contains(&format!(
+            "### USER REQUEST\n{all}\n\n### PRIOR AGENT ACTIONS"
+        )),
+        "{st}"
+    );
+    let r = session(live, &prompts);
+    assert_eq!(
+        state(&r),
+        st.replace(&all, &format!("go ahead\n\n{PROMPT}"))
+    );
+    let j = &r.event()["judge"];
+    assert_eq!(
+        (
+            j["context"]["prompts_total"].as_u64(),
+            j["context"]["prompts_kept"].as_u64()
+        ),
+        (Some(4), Some(2))
+    );
+    let wire: Value = serde_json::from_str(seen.lock().unwrap().last().unwrap()).unwrap();
+    assert_eq!(
+        wire["state"], j["state"],
+        "the anchored state is what is sent"
+    );
+    assert_eq!(
+        overrides(r.event()),
+        vec![
+            "jev.context.request_chars",
+            "jev.context.request_order",
+            "jev.context.request_prompts"
+        ]
+    );
+    // in the POC's order the anchor comes first
+    let r = session("[jev.context]\nrequest_prompts = \"anchored\"\n", &prompts);
+    assert_eq!(
+        state(&r),
+        st.replace(&all, &format!("{PROMPT}\n\ngo ahead"))
+    );
+
+    // a most recent prompt of 20 characters or more goes alone
+    let prompts = [first, log, PROMPT];
+    let all = prompts.join("\n\n");
+    let st = state(&session("", &prompts));
+    assert_eq!(state(&session(live, &prompts)), st.replace(&all, PROMPT));
+    // at 45, PROMPT (40 characters) is short, and its anchor is the log (48)
+    let r = session(&format!("{live}request_anchor_chars = 45\n"), &prompts);
+    assert_eq!(state(&r), st.replace(&all, &format!("{PROMPT}\n\n{log}")));
+    assert!(r.config_errors().is_empty() && r.config_warnings().is_empty());
+}
+
 /// The embedded rubric with `f5_exceeds_approval` renamed.
 fn renamed_rubric(dir: &Path) -> PathBuf {
     let text = std::fs::read_to_string(format!(

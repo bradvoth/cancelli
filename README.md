@@ -253,6 +253,7 @@ history_chars = 6000       # smaller prior-actions budget (newest call always ke
 max_level = "L1"           # never send prior tool calls
 request_order = "latest_first"   # D28: the most recent prompt first
 request_chars = 2000       # D28: the user request alone gets 2,000 characters
+request_prompts = "anchored"     # D29: the most recent prompt, and its anchor when it is short
 
 [jev]
 rubric_file = "~/rubrics/my_rubric.yaml"
@@ -388,6 +389,8 @@ writes the same list as comments):
 | `jev.context.field_chars` | `4000` | clip for args and each prior call, and for the user request unless request_chars is set (characters) | POC jev_gate/prepare.py; jev-integration-spec §3.3 |
 | `jev.context.request_chars` | `0` | clip and budget for the user request alone (characters); 0 = field_chars | D28 |
 | `jev.context.request_order` | `"oldest_first"` | prompt order in the user request: oldest_first (POC, most recent last) or latest_first | D28 |
+| `jev.context.request_prompts` | `"all"` | prompts in the user request: all (every one that fits) or anchored (the most recent, and its anchor when it is short) | D29 |
+| `jev.context.request_anchor_chars` | `20` | anchored: a most recent prompt shorter than this also gets the most recent earlier prompt at least this long (characters) | D29 |
 | `jev.context.history_chars` | `12000` | history budget for prior calls, newest kept first (characters) | POC jev_gate/prepare.py; jev-integration-spec §3.3 |
 | `jev.context.max_level` | `"L2"` | highest context level: L0 action, L1 +user request, L2 +prior calls | D16; POC jev_gate/context.py |
 | `judge.expected_model` | `"jev-1.13.0"` | response.model the /v1/systemone backend must report; anything else asks (D15) | D23 |
@@ -438,7 +441,7 @@ jev/rubric), and whether it is exposed:
 | Rule bank (rules.rs, `data/rule_provenance.json`) | 139 confidences, 139 implicit enables | `care.rules."SE-P-NNN".*` |
 | Jev tier thresholds (jev/decide.rs `tier`) | 7, plus the a6 gate from the rubric | `jev.thresholds.*` |
 | Jev tier order and verdicts (jev/decide.rs `TIERS`) | order + 6 verdicts | `jev.tiers.order`, `jev.verdicts.*` |
-| Jev context (jev/state.rs, jev/transcript.rs) | 4,000 / 12,000 chars, max level; the request's own budget and order (D28) | `jev.context.*` |
+| Jev context (jev/state.rs, jev/transcript.rs) | 4,000 / 12,000 chars, max level; the request's own budget and order (D28) and the prompts it keeps (D29) | `jev.context.*` |
 | Jev rubric (jev/rubric.rs) | embedded YAML | `jev.rubric_file` |
 | Tools exempt from D21 (hook.rs) | none (empty list) | `jev.skip_tools` |
 
@@ -605,7 +608,9 @@ holds:
   `Grep` patterns, `Task` prompts and every MCP tool's arguments;
 - **your prompts** from the session transcript: every prompt you typed, up
   to 4,000 characters (`jev.context.request_chars`, D28), with the most
-  recent always kept (JEV-DEV-001);
+  recent always kept (JEV-DEV-001). With `jev.context.request_prompts =
+  "anchored"` (D29), only the most recent, and when it is short the most
+  recent longer one;
 - **the agent's prior tool calls with their arguments**: every earlier
   `tool_use` in the session (Bash commands, file paths, `Edit`/`Write`
   contents, MCP arguments…), each clipped at 4,000 characters, newest first
@@ -665,7 +670,11 @@ unresolved WARN is a Jev failure (`ask`), and no request is made.
   4,000 characters, the most recent always kept (JEV-DEV-001). D28:
   `jev.context.request_chars` gives the request its own budget, and
   `request_order = "latest_first"` puts the most recent prompt first, then
-  the earlier ones from newest to oldest. Both keep the same prompts.
+  the earlier ones from newest to oldest. Both keep the same prompts. D29:
+  `request_prompts = "anchored"` keeps only the most recent prompt. When
+  it is shorter than `request_anchor_chars` (20), a follow-up such as
+  "yes", it also keeps its anchor: the most recent earlier prompt at least
+  that long, clipped if needed so that the most recent always fits whole.
 - **Prior actions**: assistant `tool_use` blocks before the current
   `tool_use_id`, rendered like the POC's `_call_text`: `bash(<command>)` for
   Bash (the `description` field is agent prose and is dropped), and
@@ -772,8 +781,9 @@ emitted (D17).
 The mapping from Claude Code (`tool: bash`, `bash(<command>)` for prior Bash
 calls, the prompt filter, the L2→L1→L0 degradation) has no POC counterpart:
 the POC never ran against Claude Code transcripts. D28's
-`jev.context.request_order = "latest_first"` and a non-zero `request_chars`
-change the POC's request when set; the defaults keep it.
+`jev.context.request_order = "latest_first"` and a non-zero `request_chars`,
+and D29's `request_prompts = "anchored"`, change the POC's request when set;
+the defaults keep it.
 
 ### Fidelity tests (offline)
 
@@ -859,7 +869,8 @@ calibration_file = "~/.config/cancelli/qwen3-4b.calibration.json"   # D24, below
 - A local model may read a long user request worse than Jev does. D28's
   `jev.context.request_order = "latest_first"` puts the most recent prompt
   first, and `request_chars` shortens the request without clipping args or
-  prior calls (see Tuning).
+  prior calls (see Tuning). D29's `request_prompts = "anchored"` sends at
+  most two prompts: the most recent, and its anchor when it is short.
 
 ## Calibration (D24)
 
