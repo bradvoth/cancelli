@@ -48,7 +48,8 @@ enum Cmd {
         /// Operating mode (thresholds).
         #[arg(long, value_enum)]
         mode: Option<ModeArg>,
-        /// A Jev "allow" emits permissionDecision "allow" (D13).
+        /// Emit permissionDecision "allow" for every allow (CARE ALLOW and a
+        /// Jev "allow"). On by default (D22); overrides `decide_all = false`.
         #[arg(long)]
         decide_all: bool,
     },

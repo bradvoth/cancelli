@@ -33,7 +33,8 @@ pub struct HookArgs {
 /// What the hook prints and how it exits (always 0: fail open).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookOutput {
-    /// Stdout (empty in dry-run and for ALLOW).
+    /// Stdout: the decision JSON, or empty when there is none (dry-run, an
+    /// allow with `decide_all` off, a tool in `skip_tools`, an internal error).
     pub stdout: String,
 }
 

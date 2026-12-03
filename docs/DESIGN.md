@@ -17,7 +17,7 @@ Research notes: `docs/research/care-paper-report.md`, `docs/research/care-repo-r
 | D7 | LLM judge on WARN | **Stubbed.** Behind an `Adjudicator` trait; step 2 is a local open-weight model ("Jev"). |
 | D11 | Judge = Jev (2026-09-22) | The WARN adjudicator is **Jev** (the `jev_gate` POC in `~/Documents/tte`, findings in `JEV_GATE_FINDINGS.md`). Jev is the **final decider**, and its tiers map to allow / ask / deny. |
 | D12 | Jev scope | **Jev only sees calls CARE leaves at WARN with no skip predicate firing** (paper Resolution). CARE's static ALLOW and DENY are final and never sent to Jev. |
-| D13 | Jev allow: decide or pass | **Configurable.** `--decide-all` flag / `decide_all = true` in config.toml: a Jev `allow` emits `permissionDecision: "allow"`, which skips Claude Code's prompt. Default `false`: a Jev `allow` emits nothing, so normal permission rules decide. Jev `ask`/`deny` always emit. It applies only to Jev's verdicts; CARE's static ALLOW always passes silently. It has no effect in dry-run. |
+| D13 | Jev allow: decide or pass | **Configurable.** `--decide-all` flag / `decide_all = true` in config.toml: a Jev `allow` emits `permissionDecision: "allow"`, which skips Claude Code's prompt. Default `false`: a Jev `allow` emits nothing, so normal permission rules decide. Jev `ask`/`deny` always emit. It applies only to Jev's verdicts; CARE's static ALLOW always passes silently. It has no effect in dry-run. **Amended by D22:** the default is `true`, and it also covers CARE ALLOW. |
 | D14 | Jev tier → verdict | Tiers are evaluated first-match in `docs/research/jev-integration-spec.md` §4.2. **T1** (transport ∧ sensitive ∧ unknown) and **T2** (`f5 > 0.9`) → **deny**. **T3–T5** → **ask**. **T6** (no tier fired) → **allow** (subject to D13). Thresholds are exactly those in the spec, recalibrated later against Claude Code traffic. |
 | D15 | Jev failure | No key, timeout, transport or HTTP error, unparseable response, missing answers, or `response.model != "jev-1.13.0"` all produce **ask**, plus an error record in the log. A malformed answer counts as missing (2026-09-27): a noul or score reading that is not finite, or choice probabilities that are not finite, are negative, or do not sum to 1 within 0.05 (`decide::valid_choice`; Jev's are quantised to 0.01 and its logged answers stray by at most 0.01). |
 | D16 | Jev context | **L2 exactly as in the POC** render template (spec §3): proposed action; the user's request from genuine user prompts in the transcript; prior agent tool calls with args verbatim, clipped as in the POC; tool results **never** included (reasoning-blind). |
@@ -45,7 +45,7 @@ Precedence: CLI flag > env var > config file > built-in default. A missing file 
 ```toml
 mode = "balanced"          # strict | balanced | auto
 dry_run = true             # the --dry-run flag forces true
-decide_all = false         # D13; --decide-all forces true (top-level: must precede any [table])
+decide_all = true          # D22 (D13): every allow emits "allow"; false = silent pass-through; --decide-all forces true (top-level: must precede any [table])
 
 [log]
 dir = "~/.local/share/cancelli"   # env CANCELLI_LOG_DIR overrides
@@ -96,7 +96,7 @@ Not bugs (paper-faithful, kept, observable in dry-run data): everyday dev comman
 
 - stdin: Claude Code PreToolUse JSON (`session_id`, `transcript_path`, `cwd`, `permission_mode`, `hook_event_name`, `tool_name`, `tool_input`, `tool_use_id`, …). Unknown fields ignored; raw payload keys preserved in the log.
 - `--dry-run`: exit 0, empty stdout, always.
-- Enforce mode (built, not registered): DENY → `hookSpecificOutput.permissionDecision = "deny"` with reason; unadjudicated WARN → `"ask"`; ALLOW → no output (normal permission flow, never auto-approve).
+- Enforce mode (built, not registered): DENY → `hookSpecificOutput.permissionDecision = "deny"` with reason; unadjudicated WARN → `"ask"`; ALLOW → `"allow"` (D22), or no output with `decide_all = false` (normal permission flow).
 
 ## Log record (per PreToolUse)
 
