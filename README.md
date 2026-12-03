@@ -30,8 +30,8 @@ For a `Bash` tool call it runs the CARE pipeline:
    **L3 path** (sensitivity tiers, read/write aware), **L4 pattern** (the
    139-rule provenance bank).
 3. **L5 aggregation** `0.30·sem + 0.30·path + 0.30·pat + 0.10·struct`, then a
-   provisional verdict per mode (strict `0.10/0.20`, balanced `0.15/0.35`,
-   auto `0.20/0.50`).
+   provisional verdict per mode (strict `0.10/0.20`, balanced `0.04/0.55`,
+   auto `0.20/0.50`; balanced is the D27 default, the paper's is `0.15/0.35`).
 4. **Resolution** — the paper's skip predicates (`p_rule ∨ p_spath ∨ p_sem`);
    a WARN with no skip goes to Jev, whose tier decides allow / ask / deny.
    CARE's static ALLOW and DENY are final and never sent to Jev (D12).
@@ -201,7 +201,7 @@ catalogs and regexes stay embedded. The guardrails (D20):
   [Tunables](#tunables)). The parity suite runs on `CareTunables::paper()`;
   the Jev fidelity/offline tests and the smoke replays run on the defaults.
   `tests/golden/tunables_default.json` pins
-  the default values (and their fingerprint, `371a6d0ee7fe7bda`), so any
+  the default values (and their fingerprint, `441f586d8f2e30c0`), so any
   drift of a default fails a test.
 - **Validated per key, fail open.** Weights must be finite and ≥ 0.
   Probabilities, scores and thresholds must be in [0, 1], and
